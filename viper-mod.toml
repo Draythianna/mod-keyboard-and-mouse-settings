@@ -1,0 +1,7 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "keyboard-and-mouse-settings"
+dll = "viper_kbm.dll"
+name = "Keyboard and Mouse Settings"
+description = "Native keyboard-and-mouse controls for GTA VI with added Mouse Look tuning! Maps keys and mouse buttons to the game's own actions with three layout presets, dynamic on-screen K&M prompts, and full mouse look sensitivity, acceleration, aim overdrive, vertical gain, smoothing, deadzone, and invert-Y sliders in the settings panel."
+license = "GPL-3.0-or-later"
+abi = 2
