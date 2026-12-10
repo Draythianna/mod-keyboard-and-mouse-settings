@@ -1352,6 +1352,16 @@ impl InputState {
         }
     }
 
+    /// Drops every key in `mask` (keys held for another mod's hotkey chord, see
+    /// `viper::input::chord_held_mask`), so holding Ctrl for `Ctrl+F9` doesn't also dive.
+    #[inline]
+    fn without(mut self, mask: [u64; 4]) -> Self {
+        for (w, m) in self.vk_bits.iter_mut().zip(mask) {
+            *w &= !m;
+        }
+        self
+    }
+
     #[inline]
     fn any_pressed(&self) -> bool {
         self.vk_bits != [0; 4] || self.wheel != 0
@@ -1430,6 +1440,35 @@ pub fn bind_produces(b: &KeyBindings, ctx: PlayContext, prompts: PromptState, bi
         PadSource::LeftTrigger => plan.left_trigger,
         PadSource::RightTrigger => plan.right_trigger,
     }
+}
+
+/// Stick deflection (of 32767) past which a physical controller's stick counts as used. Above
+/// XInput's own dead zones (7849 left, 8689 right), so a resting or drifting stick never counts.
+pub const PAD_STICK_ACTIVE: i16 = 12_000;
+/// Trigger pull (of 255) past which a physical controller's trigger counts as used.
+pub const PAD_TRIGGER_ACTIVE: u8 = 64;
+
+/// Whether an XInput controller report shows the player using the pad: any button down, a trigger
+/// pulled or a stick pushed. This is the physical controller, which keyboard input can't drive, so
+/// it may switch prompts to Xbox glyphs on any screen, including the pause menu and Photo Studio,
+/// where only buttons and the D-pad are used.
+pub fn xinput_shows_pad(pad: &viper::host::XInputGamepad) -> bool {
+    let stick = |v: i16| v.unsigned_abs() > PAD_STICK_ACTIVE as u16;
+    pad.buttons != 0
+        || pad.left_trigger > PAD_TRIGGER_ACTIVE
+        || pad.right_trigger > PAD_TRIGGER_ACTIVE
+        || stick(pad.thumb_lx)
+        || stick(pad.thumb_ly)
+        || stick(pad.thumb_rx)
+        || stick(pad.thumb_ry)
+}
+
+/// Whether the game's left stick input outside gameplay (menus) comes from a controller: pushed
+/// past 0.25 while no key that VIctory's keyboard fallback turns into stick input (WASD, arrows) is
+/// down.
+pub fn menu_stick_shows_pad(x: f32, y: f32, fallback_keys_down: bool) -> bool {
+    let push = |v: f32| v > 0.25 || v < -0.25;
+    !fallback_keys_down && (push(x) || push(y))
 }
 
 /// Whether pressing `bind` alone drives some pad button or trigger in `ctx`, but not `src`: then a
@@ -1578,10 +1617,12 @@ fn evaluate_with(b: &KeyBindings, ctx: PlayContext, prompts: PromptState, raw: I
             if down(b.phone_right) {
                 pad_buttons |= PAD_RIGHT;
             }
-            if down(b.phone_accept) {
+            // Phone accept / back (Enter / Backspace by default) only while the phone is up:
+            // otherwise Xbox A and B are jump / handbrake and crouch, and Enter would jump.
+            if phone_open && down(b.phone_accept) {
                 pad_buttons |= PAD_A;
             }
-            if down(b.phone_back) {
+            if phone_open && down(b.phone_back) {
                 pad_buttons |= PAD_B;
             }
 
@@ -1749,10 +1790,12 @@ fn evaluate_with(b: &KeyBindings, ctx: PlayContext, prompts: PromptState, raw: I
             if down(b.phone_right) {
                 pad_buttons |= PAD_RIGHT;
             }
-            if down(b.phone_accept) {
+            // Phone accept / back (Enter / Backspace by default) only while the phone is up:
+            // otherwise Xbox A and B are jump / handbrake and crouch, and Enter would jump.
+            if phone_open && down(b.phone_accept) {
                 pad_buttons |= PAD_A;
             }
-            if down(b.phone_back) {
+            if phone_open && down(b.phone_back) {
                 pad_buttons |= PAD_B;
             }
 
@@ -2484,6 +2527,43 @@ pub(crate) mod runtime {
         KBM_ACTIVE.store(true, Ordering::Relaxed);
     }
 
+    /// XInput slots seen connected (bit per user index), the last packet number of each, and when
+    /// the disconnected slots were last probed (`XInputGetState` on an empty slot is slow, so those
+    /// are probed every `XINPUT_RESCAN_MS` only).
+    static XINPUT_CONNECTED: AtomicU32 = AtomicU32::new(0);
+    static XINPUT_PACKETS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+    static XINPUT_SCANNED_MS: AtomicU64 = AtomicU64::new(0);
+    const XINPUT_RESCAN_MS: u64 = 2000;
+
+    /// Switches prompts to Xbox glyphs when a physical XInput controller reports new input. The
+    /// game-side button writes can't tell a pad's A from VIctory's keyboard fallback pressing it, and
+    /// the pause menu and Photo Studio are driven by buttons and the D-pad only, so without this the
+    /// keycaps stayed there for a controller player.
+    fn poll_xinput_activity() {
+        let now = viper::__private::rt::sys::now_ms();
+        let rescan = now.saturating_sub(XINPUT_SCANNED_MS.load(Ordering::Relaxed)) >= XINPUT_RESCAN_MS;
+        if rescan {
+            XINPUT_SCANNED_MS.store(now, Ordering::Relaxed);
+        }
+        let mut connected = XINPUT_CONNECTED.load(Ordering::Relaxed);
+        for slot in 0..4u32 {
+            let bit = 1u32 << slot;
+            if connected & bit == 0 && !rescan {
+                continue;
+            }
+            let Some(st) = host::xinput_get_state(slot) else {
+                connected &= !bit;
+                continue;
+            };
+            connected |= bit;
+            let last = XINPUT_PACKETS[slot as usize].swap(st.packet_number, Ordering::Relaxed);
+            if last != st.packet_number && crate::kbm::xinput_shows_pad(&st.gamepad) {
+                note_pad_active("controller input");
+            }
+        }
+        XINPUT_CONNECTED.store(connected, Ordering::Relaxed);
+    }
+
     unsafe fn resolve_action_ids(base: usize) -> [Option<usize>; ACTION_COUNT] {
         let mut resolved = [None; ACTION_COUNT];
         for a in SemAction::all() {
@@ -2627,37 +2707,112 @@ pub(crate) mod runtime {
         }
     }
 
-    fn sample_inputs(bindings: &KeyBindings) -> Option<InputState> {
-        let hwnd = host::focused_window()?;
-        ensure_wheel_hook(hwnd);
-        // The game may register its own raw-mouse target later, which silently replaces ours;
-        // claim it again about once a second (WM_INPUT still chains to the game's wndproc).
-        if MOUSE_ENABLED.load(Ordering::Relaxed)
-            && HOOKED_HWND.load(Ordering::Relaxed) == hwnd as isize
-            && REREG_TICKS.fetch_add(1, Ordering::Relaxed) % 60 == 59
-        {
-            // SAFETY: same call as the initial registration, on the hooked window.
-            unsafe { register_raw_mouse(hwnd) };
+    // --- Test-only injected input (`test_input.rs`; off unless VIPER_KBM_TEST_INPUT=1) ---------
+    static TEST_ON: AtomicBool = AtomicBool::new(false);
+    static TEST_BLOCK: crate::test_input::Block = crate::test_input::Block::new();
+    /// The last post taken, the keys it holds and until when (this mod's clock). Only the pad
+    /// update thread touches these.
+    static TEST_SEQ: AtomicU32 = AtomicU32::new(0);
+    static TEST_KEYS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static TEST_UNTIL: AtomicU64 = AtomicU64::new(0);
+    static TEST_INJECTED: AtomicBool = AtomicBool::new(false);
+
+    /// Turns the injected-input hook on and publishes its block. Returns whether a driver can find it.
+    pub(crate) fn enable_test_input() -> bool {
+        TEST_SEQ.store(TEST_BLOCK.seq.load(Ordering::Acquire), Ordering::Relaxed);
+        TEST_ON.store(true, Ordering::Release);
+        crate::test_input::publish(&TEST_BLOCK)
+    }
+
+    /// The injected keys held now, and the wheel detents of a post taken this tick.
+    fn test_injected() -> ([u64; 4], i32) {
+        let now = viper::__private::rt::sys::now_ms();
+        let mut wheel = 0;
+        if let Some((seq, keys, hold, w)) = TEST_BLOCK.take(TEST_SEQ.load(Ordering::Relaxed)) {
+            TEST_SEQ.store(seq, Ordering::Relaxed);
+            for (slot, k) in TEST_KEYS.iter().zip(keys) {
+                slot.store(k, Ordering::Relaxed);
+            }
+            TEST_UNTIL.store(now + u64::from(hold), Ordering::Relaxed);
+            wheel = w;
         }
-        let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-        let mut state = InputState {
-            vk_bits: [0; 4],
-            wheel,
+        if now >= TEST_UNTIL.load(Ordering::Relaxed) {
+            return ([0; 4], wheel);
+        }
+        ([0, 1, 2, 3].map(|i| TEST_KEYS[i].load(Ordering::Relaxed)), wheel)
+    }
+
+    /// Reports one tick's decision to the test block (only with the hook on).
+    fn test_report(ctx: PlayContext, raw: &InputState, plan: &TickPlan, focused: bool) {
+        let b = &TEST_BLOCK;
+        let kind = match ctx {
+            PlayContext::Vehicle { vehicle_kind, .. } => u32::from(vehicle_kind),
+            _ => 0,
         };
-        let mut polled = [0u64; 4];
-        for bind in bindings.all_binds() {
-            for &vk in bind.vks() {
-                let word = (vk >> 6) as usize;
-                let bit = 1u64 << (vk & 63);
-                if (polled[word] & bit) == 0 {
-                    polled[word] |= bit;
-                    if host::async_key_down(i32::from(vk)) {
-                        state.set_vk(vk);
+        b.ctx.store(u32::from(encode_ctx(ctx)) | (kind << 8), Ordering::Relaxed);
+        b.actions.store(plan.actions, Ordering::Relaxed);
+        b.pad_buttons.store(plan.pad_buttons, Ordering::Relaxed);
+        use crate::test_input::*;
+        let flags = if plan.right_trigger { F_RIGHT_TRIGGER } else { 0 }
+            | if plan.left_trigger { F_LEFT_TRIGGER } else { 0 }
+            | if plan.stick_y.is_some() { F_STICK_Y } else { 0 }
+            | if ctx != PlayContext::Menu { F_GAMEPLAY } else { 0 }
+            | if focused { F_FOCUSED } else { 0 }
+            | if TEST_INJECTED.load(Ordering::Relaxed) { F_INJECTED } else { 0 };
+        b.flags.store(flags, Ordering::Relaxed);
+        b.stick_x.store(plan.stick_x.to_bits(), Ordering::Relaxed);
+        b.stick_y.store(plan.stick_y.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
+        for (slot, k) in b.seen_keys.iter().zip(raw.vk_bits) {
+            slot.store(k, Ordering::Relaxed);
+        }
+        b.ticks.fetch_add(1, Ordering::Release);
+    }
+
+    fn sample_inputs(bindings: &KeyBindings) -> Option<InputState> {
+        let test = TEST_ON.load(Ordering::Relaxed);
+        let focused = host::focused_window();
+        if focused.is_none() && !test {
+            return None;
+        }
+        let mut state = InputState::default();
+        if let Some(hwnd) = focused {
+            ensure_wheel_hook(hwnd);
+            // The game may register its own raw-mouse target later, which silently replaces ours;
+            // claim it again about once a second (WM_INPUT still chains to the game's wndproc).
+            if MOUSE_ENABLED.load(Ordering::Relaxed)
+                && HOOKED_HWND.load(Ordering::Relaxed) == hwnd as isize
+                && REREG_TICKS.fetch_add(1, Ordering::Relaxed) % 60 == 59
+            {
+                // SAFETY: same call as the initial registration, on the hooked window.
+                unsafe { register_raw_mouse(hwnd) };
+            }
+            state.wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+            let mut polled = [0u64; 4];
+            for bind in bindings.all_binds() {
+                for &vk in bind.vks() {
+                    let word = (vk >> 6) as usize;
+                    let bit = 1u64 << (vk & 63);
+                    if (polled[word] & bit) == 0 {
+                        polled[word] |= bit;
+                        if host::async_key_down(i32::from(vk)) {
+                            state.set_vk(vk);
+                        }
                     }
                 }
             }
         }
-        Some(state)
+        if test {
+            // Test hook: the driver's keys go in as if they were down on the keyboard.
+            let (keys, wheel) = test_injected();
+            for (w, k) in state.vk_bits.iter_mut().zip(keys) {
+                *w |= k;
+            }
+            state.wheel = state.wheel.saturating_add(wheel);
+            TEST_INJECTED.store(keys != [0; 4] || wheel != 0, Ordering::Relaxed);
+        }
+        // Keys a mod's fired hotkey chord still holds are not game input (mods on older SDKs
+        // never mark theirs, so the mask is then empty).
+        Some(state.without(viper::input::chord_held_mask()))
     }
 
     unsafe fn active_action_state(base: usize, action_id: usize) -> Option<*const u8> {
@@ -2894,10 +3049,14 @@ pub(crate) mod runtime {
             read_prompt_state(base)
         };
         CURRENT_PROMPTS.store(prompts.encode(), Ordering::Relaxed);
+        poll_xinput_activity();
         if raw.any_pressed() {
             note_kbm_active();
         }
         let plan = evaluate_with(&bindings, ctx, prompts, raw);
+        if TEST_ON.load(Ordering::Relaxed) {
+            test_report(ctx, &raw, &plan, host::focused_window().is_some());
+        }
 
         if trace_enabled() {
             static LAST_SIG: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -3072,6 +3231,14 @@ pub(crate) mod runtime {
             }
             (further(pad_x, kx), further(pad_y, ky))
         } else {
+            // Outside gameplay (pause menu, map, Photo Studio) the stick passes through untouched;
+            // a push there with no WASD / arrow key down is a controller's.
+            let fallback_keys_down = [b'W', b'A', b'S', b'D', 0x25, 0x26, 0x27, 0x28]
+                .iter()
+                .any(|&vk| host::async_key_down(i32::from(vk)));
+            if crate::kbm::menu_stick_shows_pad(x, y, fallback_keys_down) {
+                note_pad_active("left stick");
+            }
             (x, y)
         };
         let write: unsafe extern "system" fn(*mut u8, f32, f32) =
@@ -3460,9 +3627,60 @@ pub unsafe fn install(
     }
 }
 
+/// Turns on the test-only injected input (`test_input.rs`) after [`install`]. Returns whether
+/// its block was published (a driver can find it).
+pub fn enable_test_input() -> bool {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        runtime::enable_test_input()
+    }
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chord_held_keys_are_dropped() {
+        // Ctrl+F9 fired in another mod: Ctrl (both sides) and F9 are masked, W still walks.
+        let mut mask = [0u64; 4];
+        for vk in [0x11u8, 0xA2, 0xA3, 0x78] {
+            mask[(vk >> 6) as usize] |= 1u64 << (vk & 63);
+        }
+        let raw = InputState::from_binds(&[Bind::Ctrl, Bind::W]);
+        assert!(raw.is_down(Bind::Ctrl));
+        let s = raw.without(mask);
+        assert!(!s.is_down(Bind::Ctrl), "a chord's Ctrl is not a dive");
+        assert!(s.is_down(Bind::W));
+        assert_eq!(InputState::from_binds(&[Bind::Ctrl]).without([0; 4]).is_down(Bind::Ctrl), true, "empty mask: unchanged");
+    }
+
+    #[test]
+    fn controller_activity_switches_glyphs_back_in_menus() {
+        use viper::host::XInputGamepad;
+        // A resting or drifting pad never counts; any button (D-pad, A, B, X...) does, and so do
+        // a pulled trigger or a pushed stick.
+        let idle = XInputGamepad::default();
+        assert!(!xinput_shows_pad(&idle));
+        let drift = XInputGamepad { thumb_lx: 9000, thumb_ry: -8000, left_trigger: 20, ..idle };
+        assert!(!xinput_shows_pad(&drift));
+        for buttons in [0x0001u16, 0x0002, 0x1000, 0x2000, 0x4000, 0x8000, 0x0010] {
+            assert!(xinput_shows_pad(&XInputGamepad { buttons, ..idle }), "button {buttons:#x}");
+        }
+        assert!(xinput_shows_pad(&XInputGamepad { right_trigger: 200, ..idle }));
+        assert!(xinput_shows_pad(&XInputGamepad { thumb_ly: -30000, ..idle }));
+        assert!(xinput_shows_pad(&XInputGamepad { thumb_rx: 20000, ..idle }));
+
+        // Menu left stick: a push counts unless a WASD / arrow key (VIctory's stick fallback) is down.
+        assert!(menu_stick_shows_pad(0.0, -0.9, false));
+        assert!(menu_stick_shows_pad(0.6, 0.0, false));
+        assert!(!menu_stick_shows_pad(0.0, -1.0, true));
+        assert!(!menu_stick_shows_pad(0.1, -0.2, false));
+    }
 
     #[test]
     fn lmb_rmb_and_ws_differ_across_contexts() {
@@ -3846,6 +4064,40 @@ mod tests {
                 plan.actions, 0,
                 "bind={bind:?} must not duplicate directional SemActions alongside PAD_*"
             );
+        }
+    }
+
+    #[test]
+    fn enter_and_backspace_act_only_on_the_phone() {
+        let b = KeyBindings::for_layout(Layout::Default);
+        let phone = PromptState { phone_open: true, ..Default::default() };
+        let driver = PlayContext::Vehicle { is_driver: true, vehicle_kind: 0 };
+        for ctx in [foot(false), foot(true), driver] {
+            for key in [Bind::Enter, Bind::Backspace] {
+                let raw = InputState::from_binds(&[key]);
+                let plan = evaluate_with(&b, ctx, PromptState::default(), raw);
+                assert_eq!(plan.pad_buttons & (PAD_A | PAD_B), 0, "{key:?} in {ctx:?} without the phone");
+            }
+            let enter = evaluate_with(&b, ctx, phone, InputState::from_binds(&[Bind::Enter]));
+            assert!(enter.pad_buttons & PAD_A != 0, "Enter accepts on the phone in {ctx:?}");
+            let back = evaluate_with(&b, ctx, phone, InputState::from_binds(&[Bind::Backspace]));
+            assert!(back.pad_buttons & PAD_B != 0, "Backspace backs out on the phone in {ctx:?}");
+        }
+        // Space still jumps (A) on foot and is the handbrake (A) in a car.
+        assert!(evaluate(&b, foot(false), InputState::from_binds(&[Bind::Space])).pad_buttons & PAD_A != 0);
+        assert!(evaluate(&b, driver, InputState::from_binds(&[Bind::Space])).pad_buttons & PAD_A != 0);
+    }
+
+    #[test]
+    fn test_input_tables_match() {
+        for a in SemAction::all() {
+            assert_eq!(crate::test_input::ACTION_NAMES[a as usize], alloc::format!("{a:?}"));
+        }
+        for (i, bit) in [PAD_MENU, PAD_VIEW, PAD_A, PAD_B, PAD_X, PAD_Y, PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_LB, PAD_RB, PAD_LS, PAD_RS]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(bit, 1 << i, "{}", crate::test_input::PAD_NAMES[i]);
         }
     }
 

@@ -2,6 +2,14 @@
 
 Public releases are v0.1.1 and v0.1.2. The four-part versions (v0.1.1.1 and so on) are the steps in between.
 
+## v0.1.3
+
+- Synced with the VIper `kbm` mod, keeping mouse look and the weapon wheel on scroll as they are:
+  - Enter and Backspace act as the phone's accept and back keys only while the phone is up, so Enter no longer makes you jump on foot.
+  - Keys held by another mod's fired hotkey chord are ignored.
+  - Controller input in menus (any button, a trigger or a stick on a physical pad) switches prompts back to Xbox glyphs, including in the pause menu and Photo Studio.
+  - A test-only injected input mode for headless checks (`VIPER_KBM_TEST_INPUT=1`, off for play).
+
 ## v0.1.2
 
 Native keyboard-and-mouse controls for GTA VI with added Mouse Look tuning! Maps keys and mouse buttons to the game's own actions with three layout presets, dynamic on-screen K&M prompts, and full mouse look sensitivity, acceleration, aim overdrive, vertical gain, smoothing, deadzone, weapon wheel timer, and invert-Y sliders in the settings panel.
