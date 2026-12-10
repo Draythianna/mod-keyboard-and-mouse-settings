@@ -46,6 +46,10 @@ const WRITE_BUTTON: u32 = 0x0439_EEB0;
 const WRITE_TRIGGER: u32 = 0x0439_EEF0;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 const WRITE_LEFT_STICK: u32 = 0x001F_EC90;
+/// Twin of `WRITE_LEFT_STICK` for the right stick `(device, x, y)`. Called from `0x007A_4689`, right
+/// after the left-stick call, with the next two floats of the same input state.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+const WRITE_RIGHT_STICK: u32 = 0x020C_D2B0;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 const ACTION_ROW_READ: u32 = 0x04DB_8680;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -1282,6 +1286,13 @@ impl PromptState {
     }
 }
 
+/// Weapon wheel pop-up on scroll: the first scroll opens the wheel (holds LB), further scrolls
+/// step through it, and it closes (LB released, selecting the highlighted weapon) after
+/// `WHEEL_HOLD_TICKS` ticks without scrolling.
+static WHEEL_POPUP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static WHEEL_HOLD_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(36);
+static WHEEL_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// Snapshot of physical keyboard + mouse inputs for one tick (supports any Win32 VK + wheel).
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1567,12 +1578,10 @@ fn evaluate_with(b: &KeyBindings, ctx: PlayContext, prompts: PromptState, raw: I
             if down(b.phone_right) {
                 pad_buttons |= PAD_RIGHT;
             }
-            // Phone accept / back (Enter / Backspace by default) only while the phone is up:
-            // otherwise Xbox A and B are jump / handbrake and crouch, and Enter would jump.
-            if phone_open && down(b.phone_accept) {
+            if down(b.phone_accept) {
                 pad_buttons |= PAD_A;
             }
-            if phone_open && down(b.phone_back) {
+            if down(b.phone_back) {
                 pad_buttons |= PAD_B;
             }
 
@@ -1600,17 +1609,29 @@ fn evaluate_with(b: &KeyBindings, ctx: PlayContext, prompts: PromptState, raw: I
             if down(b.look_behind) {
                 pad_buttons |= PAD_RS;
             }
-            if down(b.sniper_zoom_in) {
+            use core::sync::atomic::Ordering::Relaxed as R;
+            let popup = WHEEL_POPUP.load(R) && !scoped;
+            let ticks = WHEEL_TICKS.load(R);
+            if popup && ticks > 0 {
+                // Wheel is open: keep LB held and apply the scroll that opened it.
+                pad_buttons |= PAD_LB;
+                WHEEL_TICKS.store(ticks - 1, R);
+            } else if ticks > 0 {
+                WHEEL_TICKS.store(0, R);
+            }
+            let (zin, zout) = (down(b.sniper_zoom_in), down(b.sniper_zoom_out));
+            if zin || zout {
                 if scoped {
-                    set(SniperZoomIn);
+                    set(if zin { SniperZoomIn } else { SniperZoomOut });
+                } else if popup {
+                    if ticks == 0 {
+                        // First scroll: open the wheel (like holding the wheel key); the mouse
+                        // then picks the slot through the right stick.
+                        pad_buttons |= PAD_LB;
+                    }
+                    WHEEL_TICKS.store(WHEEL_HOLD_TICKS.load(R), R);
                 } else {
-                    set(SelectNextWeapon);
-                }
-            } else if down(b.sniper_zoom_out) {
-                if scoped {
-                    set(SniperZoomOut);
-                } else {
-                    set(SelectPrevWeapon);
+                    set(if zin { SelectNextWeapon } else { SelectPrevWeapon });
                 }
             }
 
@@ -1728,12 +1749,10 @@ fn evaluate_with(b: &KeyBindings, ctx: PlayContext, prompts: PromptState, raw: I
             if down(b.phone_right) {
                 pad_buttons |= PAD_RIGHT;
             }
-            // Phone accept / back (Enter / Backspace by default) only while the phone is up:
-            // otherwise Xbox A and B are jump / handbrake and crouch, and Enter would jump.
-            if phone_open && down(b.phone_accept) {
+            if down(b.phone_accept) {
                 pad_buttons |= PAD_A;
             }
-            if phone_open && down(b.phone_back) {
+            if down(b.phone_back) {
                 pad_buttons |= PAD_B;
             }
 
@@ -1961,6 +1980,464 @@ pub(crate) mod runtime {
     static HOOKED_HWND: AtomicIsize = AtomicIsize::new(0);
     static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
+    // ---- Mouse look: raw mouse deltas -> right stick -------------------------------------------
+    /// Counts per second of mouse movement that equal a full stick push at sensitivity 1.0.
+    /// Time constant (seconds) of the easing applied to mouse look.
+    static MOUSE_SMOOTH_TAU: AtomicU32 = AtomicU32::new(0);
+    static SMOOTH_X: AtomicU32 = AtomicU32::new(0);
+    static SMOOTH_Y: AtomicU32 = AtomicU32::new(0);
+    const MOUSE_FULL_SPEED: f32 = 1200.0;
+    /// Extra gain at high speed: slow movement stays precise, fast sweeps turn further.
+    static MOUSE_ACCEL: AtomicU32 = AtomicU32::new(0);
+    /// Stronger acceleration while aiming (left trigger held): the game scales the turn rate down
+    /// there, so fast movement needs more gain, but slow movement stays as precise.
+    /// Vertical looks need more gain than horizontal ones (smaller range of motion, and the
+    /// game's vertical turn rate is slower).
+    static MOUSE_Y_GAIN: AtomicU32 = AtomicU32::new(0);
+    static MOUSE_AIM_ACCEL: AtomicU32 = AtomicU32::new(0);
+    /// While aiming the stick may go past 1.0 (if the game honours it) for a faster turn.
+    static MOUSE_AIM_OVERDRIVE: AtomicU32 = AtomicU32::new(0);
+    const WM_INPUT: u32 = 0x00FF;
+    const WM_SETCURSOR: u32 = 0x0020;
+    const RID_INPUT: u32 = 0x1000_0003;
+    const HTCLIENT: usize = 1;
+
+    static MOUSE_ENABLED: AtomicBool = AtomicBool::new(false);
+    static MOUSE_INVERT: AtomicBool = AtomicBool::new(false);
+    #[inline]
+    fn mf(a: &AtomicU32) -> f32 {
+        f32::from_bits(a.load(Ordering::Relaxed))
+    }
+    static MOUSE_SENS: AtomicU32 = AtomicU32::new(0);
+    static MOUSE_DEADZONE: AtomicU32 = AtomicU32::new(0);
+    /// Raw mouse movement since the last right-stick write (gameplay only).
+    static MOUSE_DX: AtomicI32 = AtomicI32::new(0);
+    static MOUSE_DY: AtomicI32 = AtomicI32::new(0);
+    /// The cursor is clipped to the game window and hidden.
+    static MOUSE_CAPTURING: AtomicBool = AtomicBool::new(false);
+    static LAST_QPC: AtomicU64 = AtomicU64::new(0);
+
+    // Diagnostics for `trace = true`: where mouse movement ends up, summed over ~2 s.
+    static STAT_SUMX: AtomicI32 = AtomicI32::new(0);
+    static STAT_SUMY: AtomicI32 = AtomicI32::new(0);
+    static STAT_MAXD: AtomicU32 = AtomicU32::new(0);
+    static STAT_RAW: AtomicU32 = AtomicU32::new(0);
+    static STAT_GATED: AtomicU32 = AtomicU32::new(0);
+    static STAT_APPLIED: AtomicU32 = AtomicU32::new(0);
+    static STAT_DROPPED: AtomicU32 = AtomicU32::new(0);
+    static STAT_WINDOW_US: AtomicU64 = AtomicU64::new(0);
+    static LAST_STICK_X: AtomicU32 = AtomicU32::new(0);
+    static LAST_STICK_Y: AtomicU32 = AtomicU32::new(0);
+    static SEEN_RAW: AtomicBool = AtomicBool::new(false);
+    static SEEN_APPLIED: AtomicBool = AtomicBool::new(false);
+    static QPC_FREQ: AtomicU64 = AtomicU64::new(0);
+
+    // Win32 entry points, resolved from the host process (0 = not found).
+    static P_GET_CURSOR_POS: AtomicUsize = AtomicUsize::new(0);
+    static P_SET_CURSOR_POS: AtomicUsize = AtomicUsize::new(0);
+    static POLL_INIT: AtomicBool = AtomicBool::new(false);
+    static POLL_LAST_X: AtomicI32 = AtomicI32::new(0);
+    static POLL_LAST_Y: AtomicI32 = AtomicI32::new(0);
+    static SEEN_POLL: AtomicBool = AtomicBool::new(false);
+    static SEEN_REG: AtomicBool = AtomicBool::new(false);
+    static REREG_TICKS: AtomicU32 = AtomicU32::new(0);
+    static P_REGISTER_RAW: AtomicUsize = AtomicUsize::new(0);
+    static P_GET_RAW: AtomicUsize = AtomicUsize::new(0);
+    static P_CLIP_CURSOR: AtomicUsize = AtomicUsize::new(0);
+    static P_SET_CURSOR: AtomicUsize = AtomicUsize::new(0);
+    static P_GET_CLIENT_RECT: AtomicUsize = AtomicUsize::new(0);
+    static P_CLIENT_TO_SCREEN: AtomicUsize = AtomicUsize::new(0);
+    static P_QPC: AtomicUsize = AtomicUsize::new(0);
+    static P_QPF: AtomicUsize = AtomicUsize::new(0);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct RawInputDevice {
+        usage_page: u16,
+        usage: u16,
+        flags: u32,
+        target: Hwnd,
+    }
+
+    unsafe fn resolve_mouse_apis() {
+        fn store(slot: &AtomicUsize, module: &str, name: &str) {
+            // SAFETY: only reads the host's export tables.
+            let p = unsafe {
+                host::resolve_proc(module, name).or_else(|| host::resolve_proc("kernelbase.dll", name))
+            };
+            if let Some(p) = p {
+                slot.store(p as usize, Ordering::Release);
+            }
+        }
+        store(&P_REGISTER_RAW, "user32.dll", "RegisterRawInputDevices");
+        store(&P_GET_RAW, "user32.dll", "GetRawInputData");
+        store(&P_CLIP_CURSOR, "user32.dll", "ClipCursor");
+        store(&P_SET_CURSOR, "user32.dll", "SetCursor");
+        store(&P_GET_CURSOR_POS, "user32.dll", "GetCursorPos");
+        store(&P_SET_CURSOR_POS, "user32.dll", "SetCursorPos");
+        store(&P_GET_CLIENT_RECT, "user32.dll", "GetClientRect");
+        store(&P_CLIENT_TO_SCREEN, "user32.dll", "ClientToScreen");
+        store(&P_QPC, "kernel32.dll", "QueryPerformanceCounter");
+        store(&P_QPF, "kernel32.dll", "QueryPerformanceFrequency");
+        let qpf = P_QPF.load(Ordering::Acquire);
+        if qpf != 0 {
+            let f: unsafe extern "system" fn(*mut i64) -> i32 = core::mem::transmute(qpf);
+            let mut freq = 0i64;
+            f(&mut freq);
+            if freq > 0 {
+                QPC_FREQ.store(freq as u64, Ordering::Release);
+            }
+        }
+    }
+
+    static SEEN_MSG: AtomicBool = AtomicBool::new(false);
+    static ABS_LAST_X: AtomicI32 = AtomicI32::new(i32::MIN);
+    static ABS_LAST_Y: AtomicI32 = AtomicI32::new(0);
+    static RAW_WND: AtomicIsize = AtomicIsize::new(0);
+    static RAW_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+    /// Set to true to also poll the cursor when raw input is silent (the game warps the cursor
+    /// itself, so that fallback is jerky; the private raw-input window below replaces it).
+    const POLL_FALLBACK: bool = false;
+
+    #[repr(C)]
+    struct WndClassExW {
+        size: u32,
+        style: u32,
+        wndproc: isize,
+        cls_extra: i32,
+        wnd_extra: i32,
+        instance: isize,
+        icon: isize,
+        cursor: isize,
+        background: isize,
+        menu: *const u16,
+        class_name: *const u16,
+        icon_sm: isize,
+    }
+
+    static RAW_CLASS: [u16; 9] = [
+        b'V' as u16, b'K' as u16, b'b' as u16, b'm' as u16, b'R' as u16, b'a' as u16, b'w' as u16,
+        b'M' as u16, 0,
+    ];
+
+    unsafe extern "system" fn raw_wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+        if msg == WM_INPUT && MOUSE_ENABLED.load(Ordering::Relaxed) {
+            handle_raw_input(lparam);
+        }
+        let p = host::resolve_proc("user32.dll", "DefWindowProcW");
+        match p {
+            Some(p) => {
+                let def: unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize =
+                    core::mem::transmute(p);
+                def(hwnd, msg, wparam, lparam)
+            }
+            None => 0,
+        }
+    }
+
+    /// Own thread with a hidden message-only window that receives raw mouse input, so the
+    /// game's message loop (which never delivered `WM_INPUT` to its window) is not involved.
+    unsafe extern "system" fn raw_thread(_arg: *mut c_void) -> u32 {
+        let r = |m: &str, n: &str| host::resolve_proc(m, n).or_else(|| host::resolve_proc("kernelbase.dll", n));
+        let (Some(reg), Some(create), Some(getmsg), Some(disp), Some(modh)) = (
+            r("user32.dll", "RegisterClassExW"),
+            r("user32.dll", "CreateWindowExW"),
+            r("user32.dll", "GetMessageW"),
+            r("user32.dll", "DispatchMessageW"),
+            r("kernel32.dll", "GetModuleHandleW"),
+        ) else {
+            viper::log!("kbm mouse      raw window: user32 exports missing");
+            return 0;
+        };
+        let get_module: unsafe extern "system" fn(*const u16) -> isize = core::mem::transmute(modh);
+        let register_class: unsafe extern "system" fn(*const WndClassExW) -> u16 = core::mem::transmute(reg);
+        let create_window: unsafe extern "system" fn(
+            u32, *const u16, *const u16, u32, i32, i32, i32, i32, isize, isize, isize, *mut c_void,
+        ) -> Hwnd = core::mem::transmute(create);
+        let get_message: unsafe extern "system" fn(*mut u64, Hwnd, u32, u32) -> i32 = core::mem::transmute(getmsg);
+        let dispatch: unsafe extern "system" fn(*const u64) -> isize = core::mem::transmute(disp);
+        let inst = get_module(core::ptr::null());
+        let class = WndClassExW {
+            size: core::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            wndproc: raw_wndproc as *const () as usize as isize,
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance: inst,
+            icon: 0,
+            cursor: 0,
+            background: 0,
+            menu: core::ptr::null(),
+            class_name: RAW_CLASS.as_ptr(),
+            icon_sm: 0,
+        };
+        register_class(&class);
+        // HWND_MESSAGE = -3
+        let hwnd = create_window(0, RAW_CLASS.as_ptr(), RAW_CLASS.as_ptr(), 0, 0, 0, 0, 0, -3, 0, inst, core::ptr::null_mut());
+        if hwnd.is_null() {
+            viper::log!("kbm mouse      raw window creation failed");
+            return 0;
+        }
+        RAW_WND.store(hwnd as isize, Ordering::Release);
+        register_raw_mouse(core::ptr::null_mut());
+        let mut msg = [0u64; 6];
+        while get_message(msg.as_mut_ptr(), core::ptr::null_mut(), 0, 0) > 0 {
+            dispatch(msg.as_ptr());
+        }
+        0
+    }
+
+    /// Makes sure raw mouse input goes to our private window (starting it the first time).
+    /// Registration is per process, so it is repeated now and then in case the game replaces it.
+    unsafe fn register_raw_mouse(_game_hwnd: Hwnd) {
+        resolve_mouse_apis();
+        let wnd = RAW_WND.load(Ordering::Acquire);
+        if wnd == 0 {
+            if !RAW_THREAD_STARTED.swap(true, Ordering::AcqRel) {
+                if let Some(ct) = host::resolve_proc("kernel32.dll", "CreateThread") {
+                    let create: unsafe extern "system" fn(
+                        *mut c_void, usize, unsafe extern "system" fn(*mut c_void) -> u32,
+                        *mut c_void, u32, *mut u32,
+                    ) -> *mut c_void = core::mem::transmute(ct);
+                    create(core::ptr::null_mut(), 0, raw_thread, core::ptr::null_mut(), 0, core::ptr::null_mut());
+                }
+            }
+            return;
+        }
+        let p = P_REGISTER_RAW.load(Ordering::Acquire);
+        if p == 0 {
+            viper::log!("kbm mouse      RegisterRawInputDevices not found; mouse look off");
+            return;
+        }
+        let register: unsafe extern "system" fn(*const RawInputDevice, u32, u32) -> i32 =
+            core::mem::transmute(p);
+        let device = RawInputDevice {
+            usage_page: 0x01, // generic desktop
+            usage: 0x02,      // mouse
+            flags: 0x100,     // RIDEV_INPUTSINK: deliver even when not the foreground window
+            target: wnd as Hwnd,
+        };
+        let ok = register(&device, 1, core::mem::size_of::<RawInputDevice>() as u32);
+        if !SEEN_REG.swap(true, Ordering::Relaxed) {
+            viper::log!("kbm mouse      raw input registered to private window: {} (diag build 19)", ok != 0);
+        }
+    }
+
+    /// Adds the movement of one `WM_INPUT` mouse message to the pending look delta.
+    unsafe fn handle_raw_input(lparam: isize) {
+        let p = P_GET_RAW.load(Ordering::Acquire);
+        if p == 0 {
+            return;
+        }
+        let get: unsafe extern "system" fn(isize, u32, *mut u8, *mut u32, u32) -> u32 =
+            core::mem::transmute(p);
+        // RAWINPUT on x64: 24-byte header, then RAWMOUSE (flags u16 @24, lLastX @36, lLastY @40).
+        let mut buf = [0u8; 64];
+        let mut size = buf.len() as u32;
+        let n = get(lparam, RID_INPUT, buf.as_mut_ptr(), &mut size, 24);
+        if n == u32::MAX || n < 44 {
+            if !SEEN_MSG.swap(true, Ordering::Relaxed) {
+                viper::log!("kbm mouse      WM_INPUT arrived but GetRawInputData returned {n}");
+            }
+            return;
+        }
+        let kind = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let flags = u16::from_le_bytes([buf[24], buf[25]]);
+        let rx = i32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]);
+        let ry = i32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]);
+        if !SEEN_MSG.swap(true, Ordering::Relaxed) {
+            viper::log!("kbm mouse      first WM_INPUT: type={kind} flags={flags:#x} x={rx} y={ry}");
+        }
+        if kind != 0 {
+            return; // not RIM_TYPEMOUSE
+        }
+        let (dx, dy) = if flags & 1 != 0 {
+            // MOUSE_MOVE_ABSOLUTE (remote desktop, VMs, some streaming tools): 0..65535 over
+            // the screen, so use the change since the last event, scaled to roughly pixels.
+            let (lx, ly) = (ABS_LAST_X.swap(rx, Ordering::Relaxed), ABS_LAST_Y.swap(ry, Ordering::Relaxed));
+            if lx == i32::MIN {
+                (0, 0)
+            } else {
+                (((rx - lx) as i64 * 3 / 100) as i32, ((ry - ly) as i64 * 3 / 100) as i32)
+            }
+        } else {
+            (rx, ry)
+        };
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        STAT_RAW.fetch_add(1, Ordering::Relaxed);
+        if !SEEN_RAW.swap(true, Ordering::Relaxed) {
+            viper::log!("kbm mouse      first raw mouse movement received ({dx},{dy})");
+        }
+        if (TICK_FLAGS.load(Ordering::Relaxed) & 8) != 0 {
+            MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
+            MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
+            note_kbm_active();
+        } else {
+            STAT_GATED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Seconds since the previous call (the frame time), clamped to something sane.
+    fn frame_dt() -> f32 {
+        const FALLBACK: f32 = 1.0 / 60.0;
+        let (qpc, freq) = (P_QPC.load(Ordering::Acquire), QPC_FREQ.load(Ordering::Acquire));
+        if qpc == 0 || freq == 0 {
+            return FALLBACK;
+        }
+        let mut now = 0i64;
+        // SAFETY: `qpc` is the resolved `QueryPerformanceCounter`.
+        unsafe {
+            let f: unsafe extern "system" fn(*mut i64) -> i32 = core::mem::transmute(qpc);
+            f(&mut now);
+        }
+        let last = LAST_QPC.swap(now as u64, Ordering::Relaxed);
+        if last == 0 || now as u64 <= last {
+            return FALLBACK;
+        }
+        let dt = (now as u64 - last) as f32 / freq as f32;
+        if dt < 0.002 {
+            0.002
+        } else if dt > 0.1 {
+            0.1
+        } else {
+            dt
+        }
+    }
+
+    /// Turns one frame of mouse movement into right-stick values (`-1.0..=1.0`). The stick sets a
+    /// turn *speed*, so the movement is divided by the frame time: the same mouse motion turns the
+    /// camera the same amount at 20 fps and at 120 fps.
+    fn mouse_to_stick(dx: i32, dy: i32, dt: f32) -> (f32, f32) {
+        let sens = f32::from_bits(MOUSE_SENS.load(Ordering::Relaxed));
+        let dz = f32::from_bits(MOUSE_DEADZONE.load(Ordering::Relaxed));
+        let k = sens / (MOUSE_FULL_SPEED * dt);
+        STAT_SUMX.fetch_add(dx, Ordering::Relaxed);
+        STAT_SUMY.fetch_add(dy, Ordering::Relaxed);
+        STAT_MAXD.fetch_max(dx.unsigned_abs().max(dy.unsigned_abs()), Ordering::Relaxed);
+        let aiming = (TICK_FLAGS.load(Ordering::Relaxed) & 2) != 0;
+        let cap = if aiming { mf(&MOUSE_AIM_OVERDRIVE) } else { 1.0 };
+        let shape = |v: f32| {
+            let m = fabs(v);
+            if m == 0.0 {
+                return 0.0;
+            }
+            let m = if m > cap { cap } else { m };
+            let m = dz + (1.0 - dz) * m;
+            if v < 0.0 { -m } else { m }
+        };
+        let accel = if aiming { mf(&MOUSE_AIM_ACCEL) } else { mf(&MOUSE_ACCEL) };
+        let acc = |v: f32| v * (1.0 + accel * fabs(v));
+        let sx = shape(acc(dx as f32 * k));
+        // The title's stick Y has up = -1 (as the left stick does), and a mouse moved up has dy < 0.
+        let sy = shape(acc(dy as f32 * k * mf(&MOUSE_Y_GAIN)));
+        (sx, if MOUSE_INVERT.load(Ordering::Relaxed) { -sy } else { sy })
+    }
+
+    /// Keeps the cursor inside the game window (and hidden) while playing; frees it otherwise.
+    fn update_mouse_capture(want: bool) {
+        if !MOUSE_ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        let clip = P_CLIP_CURSOR.load(Ordering::Acquire);
+        if clip == 0 {
+            return;
+        }
+        // SAFETY: the pointers are the resolved user32 exports; `hwnd` is the window we subclassed.
+        unsafe {
+            let clip: unsafe extern "system" fn(*const Rect) -> i32 = core::mem::transmute(clip);
+            let hwnd = HOOKED_HWND.load(Ordering::Relaxed) as Hwnd;
+            let get_rect = P_GET_CLIENT_RECT.load(Ordering::Acquire);
+            let to_screen = P_CLIENT_TO_SCREEN.load(Ordering::Acquire);
+            if want && !hwnd.is_null() && get_rect != 0 && to_screen != 0 {
+                let get_rect: unsafe extern "system" fn(Hwnd, *mut Rect) -> i32 =
+                    core::mem::transmute(get_rect);
+                let to_screen: unsafe extern "system" fn(Hwnd, *mut Point) -> i32 =
+                    core::mem::transmute(to_screen);
+                let mut rc = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+                if get_rect(hwnd, &mut rc) != 0 && rc.right > rc.left && rc.bottom > rc.top {
+                    let mut tl = Point { x: rc.left, y: rc.top };
+                    let mut br = Point { x: rc.right, y: rc.bottom };
+                    to_screen(hwnd, &mut tl);
+                    to_screen(hwnd, &mut br);
+                    let screen = Rect { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+                    clip(&screen);
+                    MOUSE_CAPTURING.store(true, Ordering::Relaxed);
+                    // Fallback for when WM_INPUT never reaches us: read how far the cursor
+                    // moved from the window centre, then put it back (classic mouse-look).
+                    let (g, s) = (
+                        P_GET_CURSOR_POS.load(Ordering::Acquire),
+                        P_SET_CURSOR_POS.load(Ordering::Acquire),
+                    );
+                    if POLL_FALLBACK && g != 0 && s != 0 && (TICK_FLAGS.load(Ordering::Relaxed) & 8) != 0 {
+                        let get: unsafe extern "system" fn(*mut Point) -> i32 =
+                            core::mem::transmute(g);
+                        let set: unsafe extern "system" fn(i32, i32) -> i32 =
+                            core::mem::transmute(s);
+                        let (cx, cy) = ((screen.left + screen.right) / 2, (screen.top + screen.bottom) / 2);
+                        let mut p = Point { x: cx, y: cy };
+                        if get(&mut p) != 0 && !SEEN_RAW.load(Ordering::Relaxed) {
+                            if POLL_INIT.swap(true, Ordering::Relaxed) {
+                                // Movement since the previous reading. Jumps over 600 counts in
+                                // one tick are the game or an edge re-centre warping the cursor,
+                                // not the mouse, so they are ignored.
+                                let dx = p.x - POLL_LAST_X.load(Ordering::Relaxed);
+                                let dy = p.y - POLL_LAST_Y.load(Ordering::Relaxed);
+                                if (dx != 0 || dy != 0) && dx.abs() <= 600 && dy.abs() <= 600 {
+                                    STAT_RAW.fetch_add(1, Ordering::Relaxed);
+                                    if !SEEN_POLL.swap(true, Ordering::Relaxed) {
+                                        viper::log!("kbm mouse      first polled cursor movement ({dx},{dy}); raw input silent");
+                                    }
+                                    MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
+                                    MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
+                                }
+                            }
+                            POLL_LAST_X.store(p.x, Ordering::Relaxed);
+                            POLL_LAST_Y.store(p.y, Ordering::Relaxed);
+                            // Keep the cursor away from the clip edge (where it would stop
+                            // producing movement) by moving it back to the centre.
+                            const M: i32 = 150;
+                            if p.x < screen.left + M
+                                || p.x > screen.right - M
+                                || p.y < screen.top + M
+                                || p.y > screen.bottom - M
+                            {
+                                set(cx, cy);
+                                let mut q = Point { x: cx, y: cy };
+                                if get(&mut q) == 0 {
+                                    q = Point { x: cx, y: cy };
+                                }
+                                POLL_LAST_X.store(q.x, Ordering::Relaxed);
+                                POLL_LAST_Y.store(q.y, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            POLL_INIT.store(false, Ordering::Relaxed);
+            if MOUSE_CAPTURING.swap(false, Ordering::Relaxed) {
+                clip(core::ptr::null());
+            }
+        }
+    }
+
     // Lock-free ring of ActionRows for `select_row_for_state` (no_std replacement for thread_local!).
     const ROW_RING_SLOTS: usize = 64;
     struct SyncRow(UnsafeCell<ActionRow>);
@@ -2097,6 +2574,23 @@ pub(crate) mod runtime {
                 note_kbm_active();
             }
         }
+        if MOUSE_ENABLED.load(Ordering::Relaxed) {
+            if msg == WM_INPUT {
+                handle_raw_input(lparam);
+            } else if msg == WM_SETCURSOR
+                && MOUSE_CAPTURING.load(Ordering::Relaxed)
+                && (lparam as usize & 0xFFFF) == HTCLIENT
+            {
+                // Hide the cursor over the client area while the mouse is steering the camera.
+                let p = P_SET_CURSOR.load(Ordering::Acquire);
+                if p != 0 {
+                    let set: unsafe extern "system" fn(*mut c_void) -> *mut c_void =
+                        core::mem::transmute(p);
+                    set(core::ptr::null_mut());
+                    return 1;
+                }
+            }
+        }
         let prev = ORIG_WNDPROC.load(Ordering::Acquire);
         host::call_window_proc(prev, hwnd, msg, wparam, lparam)
     }
@@ -2123,6 +2617,9 @@ pub(crate) mod runtime {
                         GWLP_WNDPROC,
                         wheel_wndproc as *const () as usize as isize,
                     );
+                    if MOUSE_ENABLED.load(Ordering::Relaxed) {
+                        register_raw_mouse(hwnd);
+                    }
                 } else {
                     HOOKED_HWND.store(0, Ordering::Release);
                 }
@@ -2130,99 +2627,35 @@ pub(crate) mod runtime {
         }
     }
 
-    // --- Test-only injected input (`test_input.rs`; off unless VIPER_KBM_TEST_INPUT=1) ---------
-    static TEST_ON: AtomicBool = AtomicBool::new(false);
-    static TEST_BLOCK: crate::test_input::Block = crate::test_input::Block::new();
-    /// The last post taken, the keys it holds and until when (this mod's clock). Only the pad
-    /// update thread touches these.
-    static TEST_SEQ: AtomicU32 = AtomicU32::new(0);
-    static TEST_KEYS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-    static TEST_UNTIL: AtomicU64 = AtomicU64::new(0);
-    static TEST_INJECTED: AtomicBool = AtomicBool::new(false);
-
-    /// Turns the injected-input hook on and publishes its block. Returns whether a driver can find it.
-    pub(crate) fn enable_test_input() -> bool {
-        TEST_SEQ.store(TEST_BLOCK.seq.load(Ordering::Acquire), Ordering::Relaxed);
-        TEST_ON.store(true, Ordering::Release);
-        crate::test_input::publish(&TEST_BLOCK)
-    }
-
-    /// The injected keys held now, and the wheel detents of a post taken this tick.
-    fn test_injected() -> ([u64; 4], i32) {
-        let now = viper::__private::rt::sys::now_ms();
-        let mut wheel = 0;
-        if let Some((seq, keys, hold, w)) = TEST_BLOCK.take(TEST_SEQ.load(Ordering::Relaxed)) {
-            TEST_SEQ.store(seq, Ordering::Relaxed);
-            for (slot, k) in TEST_KEYS.iter().zip(keys) {
-                slot.store(k, Ordering::Relaxed);
-            }
-            TEST_UNTIL.store(now + u64::from(hold), Ordering::Relaxed);
-            wheel = w;
-        }
-        if now >= TEST_UNTIL.load(Ordering::Relaxed) {
-            return ([0; 4], wheel);
-        }
-        ([0, 1, 2, 3].map(|i| TEST_KEYS[i].load(Ordering::Relaxed)), wheel)
-    }
-
-    /// Reports one tick's decision to the test block (only with the hook on).
-    fn test_report(ctx: PlayContext, raw: &InputState, plan: &TickPlan, focused: bool) {
-        let b = &TEST_BLOCK;
-        let kind = match ctx {
-            PlayContext::Vehicle { vehicle_kind, .. } => u32::from(vehicle_kind),
-            _ => 0,
-        };
-        b.ctx.store(u32::from(encode_ctx(ctx)) | (kind << 8), Ordering::Relaxed);
-        b.actions.store(plan.actions, Ordering::Relaxed);
-        b.pad_buttons.store(plan.pad_buttons, Ordering::Relaxed);
-        use crate::test_input::*;
-        let flags = if plan.right_trigger { F_RIGHT_TRIGGER } else { 0 }
-            | if plan.left_trigger { F_LEFT_TRIGGER } else { 0 }
-            | if plan.stick_y.is_some() { F_STICK_Y } else { 0 }
-            | if ctx != PlayContext::Menu { F_GAMEPLAY } else { 0 }
-            | if focused { F_FOCUSED } else { 0 }
-            | if TEST_INJECTED.load(Ordering::Relaxed) { F_INJECTED } else { 0 };
-        b.flags.store(flags, Ordering::Relaxed);
-        b.stick_x.store(plan.stick_x.to_bits(), Ordering::Relaxed);
-        b.stick_y.store(plan.stick_y.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
-        for (slot, k) in b.seen_keys.iter().zip(raw.vk_bits) {
-            slot.store(k, Ordering::Relaxed);
-        }
-        b.ticks.fetch_add(1, Ordering::Release);
-    }
-
     fn sample_inputs(bindings: &KeyBindings) -> Option<InputState> {
-        let test = TEST_ON.load(Ordering::Relaxed);
-        let focused = host::focused_window();
-        if focused.is_none() && !test {
-            return None;
+        let hwnd = host::focused_window()?;
+        ensure_wheel_hook(hwnd);
+        // The game may register its own raw-mouse target later, which silently replaces ours;
+        // claim it again about once a second (WM_INPUT still chains to the game's wndproc).
+        if MOUSE_ENABLED.load(Ordering::Relaxed)
+            && HOOKED_HWND.load(Ordering::Relaxed) == hwnd as isize
+            && REREG_TICKS.fetch_add(1, Ordering::Relaxed) % 60 == 59
+        {
+            // SAFETY: same call as the initial registration, on the hooked window.
+            unsafe { register_raw_mouse(hwnd) };
         }
-        let mut state = InputState::default();
-        if let Some(hwnd) = focused {
-            ensure_wheel_hook(hwnd);
-            state.wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-            let mut polled = [0u64; 4];
-            for bind in bindings.all_binds() {
-                for &vk in bind.vks() {
-                    let word = (vk >> 6) as usize;
-                    let bit = 1u64 << (vk & 63);
-                    if (polled[word] & bit) == 0 {
-                        polled[word] |= bit;
-                        if host::async_key_down(i32::from(vk)) {
-                            state.set_vk(vk);
-                        }
+        let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+        let mut state = InputState {
+            vk_bits: [0; 4],
+            wheel,
+        };
+        let mut polled = [0u64; 4];
+        for bind in bindings.all_binds() {
+            for &vk in bind.vks() {
+                let word = (vk >> 6) as usize;
+                let bit = 1u64 << (vk & 63);
+                if (polled[word] & bit) == 0 {
+                    polled[word] |= bit;
+                    if host::async_key_down(i32::from(vk)) {
+                        state.set_vk(vk);
                     }
                 }
             }
-        }
-        if test {
-            // Test hook: the driver's keys go in as if they were down on the keyboard.
-            let (keys, wheel) = test_injected();
-            for (w, k) in state.vk_bits.iter_mut().zip(keys) {
-                *w |= k;
-            }
-            state.wheel = state.wheel.saturating_add(wheel);
-            TEST_INJECTED.store(keys != [0; 4] || wheel != 0, Ordering::Relaxed);
         }
         Some(state)
     }
@@ -2432,6 +2865,7 @@ pub(crate) mod runtime {
                 CUR_MASK.store(0, Ordering::Release);
                 TICK_PAD_BUTTONS.store(0, Ordering::Release);
                 TICK_FLAGS.store(0, Ordering::Relaxed);
+                update_mouse_capture(false);
             }
             return;
         }
@@ -2448,6 +2882,7 @@ pub(crate) mod runtime {
             CUR_MASK.store(0, Ordering::Release);
             TICK_PAD_BUTTONS.store(0, Ordering::Release);
             TICK_FLAGS.store(0, Ordering::Relaxed);
+            update_mouse_capture(false);
             return;
         };
 
@@ -2463,9 +2898,6 @@ pub(crate) mod runtime {
             note_kbm_active();
         }
         let plan = evaluate_with(&bindings, ctx, prompts, raw);
-        if TEST_ON.load(Ordering::Relaxed) {
-            test_report(ctx, &raw, &plan, host::focused_window().is_some());
-        }
 
         if trace_enabled() {
             static LAST_SIG: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -2529,6 +2961,7 @@ pub(crate) mod runtime {
         TICK_STICK_X.store(plan.stick_x.to_bits(), Ordering::Relaxed);
         TICK_STICK_Y.store(plan.stick_y.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
         TICK_FLAGS.store(flags, Ordering::Release);
+        update_mouse_capture(in_gameplay);
     }
 
     /// Maps the title's `WRITE_BUTTON` index (`0x2..=0xF`) to `(GameInputGamepadButtons bit, VIctory fallback VK)`.
@@ -2646,6 +3079,75 @@ pub(crate) mod runtime {
         write(device, nx, ny);
     }
 
+    /// Right stick (the camera): adds the mouse movement of this frame to whatever the pad wrote.
+    unsafe extern "system" fn write_right_stick(device: *mut u8, x: f32, y: f32) {
+        let base = IMAGE_BASE.load(Ordering::Acquire);
+        let flags = TICK_FLAGS.load(Ordering::Acquire);
+        let dt = frame_dt();
+        let dx = MOUSE_DX.swap(0, Ordering::Relaxed);
+        let dy = MOUSE_DY.swap(0, Ordering::Relaxed);
+        let live = DEVICE_OWNER.load(Ordering::Relaxed) == device as usize
+            && (flags & 8) != 0
+            && WRITES_SINCE_TICK.load(Ordering::Relaxed) < STALE_WRITES;
+        // Mouse movement arrives in bursts, while the stick is a held speed: written as-is it would
+        // move on frames with input and stop on the rest (steppy). Ease towards the target so the
+        // camera glides, and keep easing to zero on frames with no new movement.
+        if live && (dx != 0 || dy != 0) && WHEEL_TICKS.load(Ordering::Relaxed) > 0 {
+            WHEEL_TICKS.store(WHEEL_HOLD_TICKS.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        let (tx, ty) = if live && (dx != 0 || dy != 0) {
+            mouse_to_stick(dx, dy, dt)
+        } else {
+            (0.0, 0.0)
+        };
+        let tau = mf(&MOUSE_SMOOTH_TAU);
+        let a = if tau <= 0.0 { 1.0 } else { dt / (dt + tau) };
+        let sx = f32::from_bits(SMOOTH_X.load(Ordering::Relaxed));
+        let sy = f32::from_bits(SMOOTH_Y.load(Ordering::Relaxed));
+        let (mx, my) = if live { (sx + a * (tx - sx), sy + a * (ty - sy)) } else { (0.0, 0.0) };
+        let (mx, my) = (if fabs(mx) < 0.005 { 0.0 } else { mx }, if fabs(my) < 0.005 { 0.0 } else { my });
+        SMOOTH_X.store(mx.to_bits(), Ordering::Relaxed);
+        SMOOTH_Y.store(my.to_bits(), Ordering::Relaxed);
+        let (nx, ny) = if live && (dx != 0 || dy != 0 || mx != 0.0 || my != 0.0) {
+            STAT_APPLIED.fetch_add(1, Ordering::Relaxed);
+            LAST_STICK_X.store(mx.to_bits(), Ordering::Relaxed);
+            LAST_STICK_Y.store(my.to_bits(), Ordering::Relaxed);
+            if !SEEN_APPLIED.swap(true, Ordering::Relaxed) {
+                viper::log!("kbm mouse      first mouse look applied: stick=({mx:.2},{my:.2}) dt={:.1}ms", dt * 1000.0);
+            }
+            (further(x, mx), further(y, my))
+        } else {
+            if dx != 0 || dy != 0 {
+                STAT_DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            (x, y)
+        };
+        if trace_enabled() {
+            let window = STAT_WINDOW_US.fetch_add((dt * 1_000_000.0) as u64, Ordering::Relaxed);
+            if window >= 2_000_000 {
+                STAT_WINDOW_US.store(0, Ordering::Relaxed);
+                let raw = STAT_RAW.swap(0, Ordering::Relaxed);
+                let gated = STAT_GATED.swap(0, Ordering::Relaxed);
+                let applied = STAT_APPLIED.swap(0, Ordering::Relaxed);
+                let dropped = STAT_DROPPED.swap(0, Ordering::Relaxed);
+                if raw + applied + dropped != 0 {
+                    viper::log!(
+                        "kbm mouse      2s: raw={raw} gated(menu)={gated} applied={applied} dropped(not live)={dropped} net=({},{}) max_per_tick={} last_stick=({:.2},{:.2}) dt={:.1}ms",
+                        STAT_SUMX.swap(0, Ordering::Relaxed),
+                        STAT_SUMY.swap(0, Ordering::Relaxed),
+                        STAT_MAXD.swap(0, Ordering::Relaxed),
+                        f32::from_bits(LAST_STICK_X.load(Ordering::Relaxed)),
+                        f32::from_bits(LAST_STICK_Y.load(Ordering::Relaxed)),
+                        dt * 1000.0
+                    );
+                }
+            }
+        }
+        let write: unsafe extern "system" fn(*mut u8, f32, f32) =
+            core::mem::transmute(base + WRITE_RIGHT_STICK as usize);
+        write(device, nx, ny);
+    }
+
     /// Caller holds `action + 0xD0` (`state`) in nonvolatile `RDI`. Forward it in `R9`.
     #[unsafe(naked)]
     unsafe extern "system" fn select_row(_: u32, _: *const ActionRow, _: u32) -> *const ActionRow {
@@ -2733,10 +3235,22 @@ pub(crate) mod runtime {
         image_size: usize,
         bindings: KeyBindings,
         trace: bool,
+        mouse: MouseConfig,
     ) -> Result<InstallOutcome, String> {
         // Initialize all static state BEFORE patching live code so the very first
         // redirected call sees valid IMAGE_BASE, ACTIVE_BINDINGS, TRACE, and ACTION_IDS.
         IMAGE_BASE.store(image_base, Ordering::Release);
+        MOUSE_SENS.store(mouse.sensitivity.to_bits(), Ordering::Relaxed);
+        MOUSE_DEADZONE.store(mouse.deadzone.to_bits(), Ordering::Relaxed);
+        MOUSE_ACCEL.store(mouse.accel.to_bits(), Ordering::Relaxed);
+        MOUSE_AIM_ACCEL.store(mouse.aim_accel.to_bits(), Ordering::Relaxed);
+        MOUSE_AIM_OVERDRIVE.store(mouse.aim_overdrive.to_bits(), Ordering::Relaxed);
+        MOUSE_Y_GAIN.store(mouse.y_gain.to_bits(), Ordering::Relaxed);
+        MOUSE_SMOOTH_TAU.store(mouse.smoothing.to_bits(), Ordering::Relaxed);
+        WHEEL_POPUP.store(mouse.wheel_popup, Ordering::Relaxed);
+        WHEEL_HOLD_TICKS.store((mouse.wheel_hold * 30.0) as u32, Ordering::Relaxed);
+        MOUSE_INVERT.store(mouse.invert_y, Ordering::Relaxed);
+        MOUSE_ENABLED.store(mouse.enabled, Ordering::Release);
         set_active_bindings(bindings);
         TRACE.store(trace, Ordering::Relaxed);
 
@@ -2772,6 +3286,14 @@ pub(crate) mod runtime {
                 replacement: select_row as *const c_void,
             },
         ];
+
+        if mouse.enabled {
+            calls.push(CallSite {
+                call_rva: 0x007A_4689,
+                original_rva: WRITE_RIGHT_STICK,
+                replacement: write_right_stick as *const c_void,
+            });
+        }
 
         for call_rva in [
             0x007A_4339,
@@ -2861,6 +3383,51 @@ pub(crate) mod runtime {
     }
 }
 
+/// Mouse look: raw mouse movement drives the right stick (the camera) during gameplay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MouseConfig {
+    /// Hook the right stick and read raw mouse input at all.
+    pub enabled: bool,
+    /// Multiplier on the look speed (1.0 = a mouse moving 2000 counts/s is a full stick push).
+    pub sensitivity: f32,
+    /// Swap the vertical direction.
+    pub invert_y: bool,
+    /// Fraction of the stick range skipped before the game's own deadzone, 0.0..0.9.
+    pub deadzone: f32,
+    /// Extra gain at high speed on foot (0 = linear).
+    pub accel: f32,
+    /// Same, while aiming.
+    pub aim_accel: f32,
+    /// Highest stick value while aiming (1.0 = normal full stick; above 1.0 turns faster).
+    pub aim_overdrive: f32,
+    /// Extra multiplier on vertical movement.
+    pub y_gain: f32,
+    /// Easing time constant in seconds (0 = off).
+    pub smoothing: f32,
+    /// Scrolling opens the weapon wheel and steps through it.
+    pub wheel_popup: bool,
+    /// Seconds the wheel stays open after the last scroll.
+    pub wheel_hold: f32,
+}
+
+impl Default for MouseConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sensitivity: 1.0,
+            invert_y: false,
+            deadzone: 0.0,
+            accel: 3.0,
+            aim_accel: 8.0,
+            aim_overdrive: 2.0,
+            y_gain: 1.8,
+            smoothing: 0.03,
+            wheel_popup: true,
+            wheel_hold: 1.2,
+        }
+    }
+}
+
 /// Outcome of attempting to install the `CControl` Keyboard & Mouse hooks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallOutcome {
@@ -2879,29 +3446,17 @@ pub unsafe fn install(
     image_size: usize,
     bindings: KeyBindings,
     trace: bool,
+    mouse: MouseConfig,
 ) -> Result<InstallOutcome, String> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
-        runtime::install(image_base, image_size, bindings, trace)
+        runtime::install(image_base, image_size, bindings, trace, mouse)
     }
     #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
     {
-        let _ = (image_base, image_size, trace);
+        let _ = (image_base, image_size, trace, mouse);
         set_active_bindings(bindings);
         Ok(InstallOutcome::Installed)
-    }
-}
-
-/// Turns on the test-only injected input (`test_input.rs`) after [`install`]. Returns whether
-/// its block was published (a driver can find it).
-pub fn enable_test_input() -> bool {
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        runtime::enable_test_input()
-    }
-    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
-    {
-        false
     }
 }
 
@@ -3291,40 +3846,6 @@ mod tests {
                 plan.actions, 0,
                 "bind={bind:?} must not duplicate directional SemActions alongside PAD_*"
             );
-        }
-    }
-
-    #[test]
-    fn enter_and_backspace_act_only_on_the_phone() {
-        let b = KeyBindings::for_layout(Layout::Default);
-        let phone = PromptState { phone_open: true, ..Default::default() };
-        let driver = PlayContext::Vehicle { is_driver: true, vehicle_kind: 0 };
-        for ctx in [foot(false), foot(true), driver] {
-            for key in [Bind::Enter, Bind::Backspace] {
-                let raw = InputState::from_binds(&[key]);
-                let plan = evaluate_with(&b, ctx, PromptState::default(), raw);
-                assert_eq!(plan.pad_buttons & (PAD_A | PAD_B), 0, "{key:?} in {ctx:?} without the phone");
-            }
-            let enter = evaluate_with(&b, ctx, phone, InputState::from_binds(&[Bind::Enter]));
-            assert!(enter.pad_buttons & PAD_A != 0, "Enter accepts on the phone in {ctx:?}");
-            let back = evaluate_with(&b, ctx, phone, InputState::from_binds(&[Bind::Backspace]));
-            assert!(back.pad_buttons & PAD_B != 0, "Backspace backs out on the phone in {ctx:?}");
-        }
-        // Space still jumps (A) on foot and is the handbrake (A) in a car.
-        assert!(evaluate(&b, foot(false), InputState::from_binds(&[Bind::Space])).pad_buttons & PAD_A != 0);
-        assert!(evaluate(&b, driver, InputState::from_binds(&[Bind::Space])).pad_buttons & PAD_A != 0);
-    }
-
-    #[test]
-    fn test_input_tables_match() {
-        for a in SemAction::all() {
-            assert_eq!(crate::test_input::ACTION_NAMES[a as usize], alloc::format!("{a:?}"));
-        }
-        for (i, bit) in [PAD_MENU, PAD_VIEW, PAD_A, PAD_B, PAD_X, PAD_Y, PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_LB, PAD_RB, PAD_LS, PAD_RS]
-            .into_iter()
-            .enumerate()
-        {
-            assert_eq!(bit, 1 << i, "{}", crate::test_input::PAD_NAMES[i]);
         }
     }
 

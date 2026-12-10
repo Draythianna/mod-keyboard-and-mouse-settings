@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Keyboard &amp; Mouse Settings</title>
+<title>Keyboard and Mouse Settings</title>
 <style>
   :root {
     --surface: rgba(255, 255, 255, 0.04);
@@ -358,6 +358,46 @@
           <input id="search" type="text" placeholder="Filter by action or key (e.g. Jump, Space)..." />
         </div>
       </div>
+    </div>
+
+    <div class="card top-controls">
+      <div class="section-title">Mouse Look</div>
+
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Mouse look</strong>
+          <span>Move the camera with the mouse (takes effect after a game restart)</span>
+        </div>
+        <label class="switch">
+          <input id="mouse_look" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Invert vertical</strong>
+          <span>Mouse up looks down</span>
+        </div>
+        <label class="switch">
+          <input id="mouse_invert_y" type="checkbox" />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <strong>Scroll opens weapon wheel</strong>
+          <span>Mouse wheel pops up the weapon wheel and steps through it</span>
+        </div>
+        <label class="switch">
+          <input id="weapon_wheel_scroll" type="checkbox" checked />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+
+      <div class="divider"></div>
+      <div id="mouseSliders" class="stack"></div>
     </div>
 
     <div class="hint-bar">
@@ -874,11 +914,52 @@
     $("emptySearch").classList.toggle("visible", totalVisible === 0);
   }
 
+  const MOUSE_NUM = [
+    ["mouse_sensitivity", "Sensitivity", "Overall look speed", 0.1, 4, 0.05, 1.0],
+    ["mouse_accel", "Acceleration", "Extra gain at high speed on foot (0 = linear)", 0, 10, 0.1, 3.0],
+    ["mouse_aim_accel", "Aim acceleration", "Same, while aiming", 0, 20, 0.1, 8.0],
+    ["mouse_aim_overdrive", "Aim max speed", "Highest stick value while aiming (1 = normal)", 1, 4, 0.1, 2.0],
+    ["mouse_y_gain", "Vertical gain", "Multiplier on up/down movement", 0.1, 4, 0.1, 1.8],
+    ["mouse_smoothing", "Smoothing", "Easing time in seconds (0 = off)", 0, 0.2, 0.005, 0.03],
+    ["weapon_wheel_hold", "Weapon wheel hold", "Seconds the wheel stays open after the last scroll", 0.3, 3, 0.1, 1.2],
+    ["mouse_deadzone", "Deadzone", "Raise if slow movement does not turn the camera", 0, 0.9, 0.01, 0.0],
+  ];
+  const mouseVals = {};
+  (function buildMouse() {
+    const host = document.getElementById("mouseSliders");
+    for (const [key, label, desc, min, max, step, def] of MOUSE_NUM) {
+      mouseVals[key] = def;
+      const row = document.createElement("div");
+      row.className = "field";
+      row.innerHTML = '<label for="' + key + '">' + label + ' <span id="' + key + '_v" style="color:var(--text-dim)"></span></label>' +
+        '<input id="' + key + '" type="range" min="' + min + '" max="' + max + '" step="' + step + '" value="' + def + '" />' +
+        '<span style="font-size:11px;color:var(--text-dim)">' + desc + '</span>';
+      host.appendChild(row);
+      const input = row.querySelector("input");
+      const out = row.querySelector("#" + key + "_v");
+      const upd = () => { mouseVals[key] = parseFloat(input.value); out.textContent = Number(input.value).toFixed(step < 0.01 ? 3 : 2); };
+      input.addEventListener("input", upd);
+      upd();
+    }
+  })();
+  function setMouseUI(mod) {
+    $("mouse_look").checked = parseBool(mod.mouse_look, true);
+    $("mouse_invert_y").checked = parseBool(mod.mouse_invert_y, false);
+    $("weapon_wheel_scroll").checked = parseBool(mod.weapon_wheel_scroll, true);
+    for (const [key, , , , , , def] of MOUSE_NUM) {
+      const v = parseFloat(mod[key]);
+      const el = $(key);
+      el.value = Number.isFinite(v) ? v : def;
+      el.dispatchEvent(new Event("input"));
+    }
+  }
+
   function applyConfig(parsed) {
     const mod = (parsed && parsed.mod) || {};
     state.enabled = parseBool(mod.enabled, true);
     state.prompts = parseBool(mod.prompts, true);
     state.layout = normalizeLayout(mod.layout);
+    setMouseUI(mod);
     const preset = PRESETS[state.layout] || PRESETS.default;
     state.binds = { ...preset };
     for (const sec of SECTIONS) {
@@ -897,7 +978,11 @@
       enabled: $("enabled").checked,
       prompts: $("prompts").checked,
       layout: state.layout,
+      mouse_look: $("mouse_look").checked,
+      mouse_invert_y: $("mouse_invert_y").checked,
+      weapon_wheel_scroll: $("weapon_wheel_scroll").checked,
     };
+    for (const [key] of MOUSE_NUM) mod[key] = mouseVals[key];
     for (const sec of SECTIONS) {
       for (const [key] of sec.items) {
         const val = state.binds[key] ?? preset[key] ?? "None";
