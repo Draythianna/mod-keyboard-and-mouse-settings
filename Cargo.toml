@@ -14,7 +14,7 @@ name = "viper_kbm"
 crate-type = ["cdylib"]
 
 [dependencies]
-viper = { path = "../../../crates/viper" }
+viper = { git = "https://github.com/viper-community/viper", rev = "ac1a9aae98b4baf20df6f5897128453a168e6404" }
 
 [profile.dev]
 panic = "abort"

@@ -11,6 +11,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "viper"
 version = "0.2.25"
+source = "git+https://github.com/viper-community/viper?rev=ac1a9aae98b4baf20df6f5897128453a168e6404#ac1a9aae98b4baf20df6f5897128453a168e6404"
 dependencies = [
  "viper-rt",
 ]
@@ -25,10 +26,12 @@ dependencies = [
 [[package]]
 name = "viper-layout"
 version = "0.2.25"
+source = "git+https://github.com/viper-community/viper?rev=ac1a9aae98b4baf20df6f5897128453a168e6404#ac1a9aae98b4baf20df6f5897128453a168e6404"
 
 [[package]]
 name = "viper-rt"
 version = "0.2.25"
+source = "git+https://github.com/viper-community/viper?rev=ac1a9aae98b4baf20df6f5897128453a168e6404#ac1a9aae98b4baf20df6f5897128453a168e6404"
 dependencies = [
  "libm",
  "viper-layout",
